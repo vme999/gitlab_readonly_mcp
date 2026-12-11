@@ -1,0 +1,24 @@
+{
+  "name": "@vme999/gitlab_readonly_mcp",
+  "version": "0.1.1",
+  "description": "Read-only GitLab MCP server with project discovery, code browsing, and batch file reads",
+  "license": "UNLICENSED",
+  "type": "module",
+  "bin": {
+    "gitlab_readonly_mcp": "./src/cli.js"
+  },
+  "files": [
+    "src",
+    "test"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "zod": "3.25.76"
+  }
+}
