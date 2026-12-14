@@ -11,13 +11,15 @@ Add this entry to your Codex configuration and set `GITLAB_TOKEN` to your PAT. K
 ```toml
 [mcp_servers.gitlab_readonly_mcp]
 command = "npx"
-args = ["-y", "@vme999/gitlab_readonly_mcp@0.1.2"]
+args = ["-y", "@vme999/gitlab_readonly_mcp@latest"]
 startup_timeout_sec = 60
 
 [mcp_servers.gitlab_readonly_mcp.env]
 GITLAB_URL = "https://gitlab.example.com"
 GITLAB_TOKEN = "your-read-api-token"
 ```
+
+The `@latest` tag selects the current npm release when the MCP server starts. Restart the server to pick up a new release.
 
 For other MCP clients, use the same command, argument list, and environment variables. If a desktop client cannot find `npx`, set the command to its absolute path.
 
