@@ -6,7 +6,7 @@ import { registerTools } from './tools.js';
 
 try {
   const client = new GitLabClient(readConfig());
-  const server = new McpServer({ name: 'gitlab_readonly_mcp', version: '0.1.3' });
+  const server = new McpServer({ name: 'gitlab_readonly_mcp', version: '0.2.0' });
   registerTools(server, client);
   await server.connect(new StdioServerTransport());
 } catch (error) {
