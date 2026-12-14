@@ -13,6 +13,18 @@ const pages = {
 const ref = opt.describe('Branch, tag, or commit SHA. Defaults to the default branch when supported.');
 const mr = { project_id: project, mr_iid: id.describe('Merge request IID shown after !') };
 const previewFields = ['id', 'name', 'path_with_namespace', 'description', 'default_branch', 'web_url', 'visibility', 'last_activity_at'];
+const projectFields = [
+  ...previewFields, 'path', 'name_with_namespace', 'created_at', 'updated_at', 'archived', 'empty_repo',
+  'http_url_to_repo', 'ssh_url_to_repo', 'readme_url', 'avatar_url', 'topics', 'star_count', 'forks_count',
+  'open_issues_count', 'issues_enabled', 'merge_requests_enabled', 'jobs_enabled', 'wiki_enabled',
+  'merge_method', 'only_allow_merge_if_pipeline_succeeds', 'only_allow_merge_if_all_discussions_are_resolved',
+  'remove_source_branch_after_merge', 'squash_option', 'shared_runners_enabled', 'group_runners_enabled',
+];
+const groupPreviewFields = ['id', 'name', 'full_path', 'parent_id', 'visibility', 'web_url'];
+const groupFields = [
+  ...groupPreviewFields, 'path', 'full_name', 'description', 'avatar_url', 'created_at', 'archived',
+  'project_creation_level', 'subgroup_creation_level', 'request_access_enabled', 'require_two_factor_authentication',
+];
 const mrFields = ['id', 'iid', 'title', 'state', 'author', 'assignees', 'reviewers', 'source_branch', 'target_branch', 'draft', 'labels', 'created_at', 'updated_at', 'web_url'];
 const variableFields = ['key', 'variable_type', 'protected', 'masked', 'hidden', 'raw', 'environment_scope'];
 const issueFields = ['id', 'iid', 'title', 'state', 'author', 'assignees', 'labels', 'created_at', 'updated_at', 'web_url'];
@@ -20,6 +32,11 @@ const fileRange = {
   file_path: text.describe('Path relative to the repository root'),
   start_line: id.optional().describe('First line, inclusive, one-based'),
   end_line: id.optional().describe('Last line, inclusive, one-based'),
+};
+const diffOptions = {
+  file_path: opt.describe('Read one diff on this page by new_path or old_path'),
+  diff_offset: z.number().int().nonnegative().optional().describe(
+    'Resume at next_diff_offset with the same file_path and pagination settings'),
 };
 
 function pick(value, fields) {
@@ -46,7 +63,7 @@ function err(error) {
 
 export function registerTools(server, client) {
   const p = value => '/projects/' + client.encodeId(value);
-  const g = value => '/groups/' + client.encodeId(value);
+  const g = value => '/groups/' + client.encodeId(value, 'group');
   const m = (project_id, mr_iid) => p(project_id) + '/merge_requests/' + mr_iid;
   const pipeline = (project_id, pipeline_id) => p(project_id) + '/pipelines/' + pipeline_id;
 
@@ -121,8 +138,13 @@ export function registerTools(server, client) {
     }, previewFields);
   });
 
-  tool('get_project', 'Read project settings and default branch.', { project_id: project },
-    ({ project_id }) => client.one(p(project_id)));
+  tool('get_project', 'Read project metadata, selected settings and default branch.', { project_id: project },
+    async ({ project_id }) => {
+      const project = await client.one(p(project_id));
+      const detail = pick(project, projectFields);
+      if (project.namespace) detail.namespace = pick(project.namespace, [...groupPreviewFields, 'path', 'kind']);
+      return detail;
+    });
 
   tool('get_users', 'Find GitLab users by exact username.', { usernames: z.array(text).min(1).max(8) },
     async ({ usernames }) => ({
@@ -134,8 +156,9 @@ export function registerTools(server, client) {
     }));
 
   tool('list_groups', 'List groups visible to the caller.', { search: opt, ...pages },
-    params => list('/groups', params, ['id', 'name', 'full_path', 'parent_id', 'visibility', 'web_url']));
-  tool('get_group', 'Read group details.', { group_id: group }, ({ group_id }) => client.one(g(group_id)));
+    params => list('/groups', params, groupPreviewFields));
+  tool('get_group', 'Read group metadata and selected settings. Use gitlab_list_projects for projects.', { group_id: group },
+    async ({ group_id }) => pick(await client.one(g(group_id), { with_projects: false }), groupFields));
 
   projectList('list_tree', 'List files and directories at a ref.', '/repository/tree', {
     path: opt, ref, recursive: z.boolean().optional(),
@@ -180,22 +203,31 @@ export function registerTools(server, client) {
   projectList('list_commits', 'List commits, optionally scoped to a ref, path, and time range.', '/repository/commits', {
     ref_name: ref, path: opt, since: opt, until: opt, author: opt,
   });
-  tool('get_commit', 'Read a commit and optionally a page of its changed files.', {
-    project_id: project, sha: text, include_diff: z.boolean().optional(), ...pages,
-  }, async ({ project_id, sha, include_diff, ...params }) => {
+  tool('get_commit', 'Read a commit. Set include_diff to true for file diffs and continuation.', {
+    project_id: project, sha: text, include_diff: z.boolean().optional(), ...pages, ...diffOptions,
+  }, async ({ project_id, sha, include_diff, file_path, diff_offset, ...params }) => {
+    if (!include_diff && (file_path || diff_offset !== undefined)) {
+      throw new GitLabError('Set include_diff to true to read a file diff.');
+    }
     const path = p(project_id) + '/repository/commits/' + segment(sha);
     const commit = await client.one(path);
-    return include_diff ? { commit, diffs: trimDiffs(await list(path + '/diff', params)) } : commit;
+    if (!include_diff) return commit;
+    return { commit, diffs: trimDiffs(await list(path + '/diff', params), file_path, diff_offset) };
   });
 
-  tool('compare', 'Compare two refs. Response indicates when patch content is shortened.', {
+  tool('compare', 'Compare two refs. Follow next_page for more files and next_diff_offset for more patch text.', {
     project_id: project, from: text, to: text, straight: z.boolean().optional(),
-  }, async ({ project_id, ...params }) => {
+    page: pages.page.describe('Page of 20 file diffs, starting at 1'), ...diffOptions,
+  }, async ({ project_id, page = 1, file_path, diff_offset, ...params }) => {
     const result = await client.one(p(project_id) + '/repository/compare', params);
     const diffs = Array.isArray(result.diffs) ? result.diffs : [];
     const commits = Array.isArray(result.commits) ? result.commits : [];
+    const start = (page - 1) * 20;
+    const next = start + 20 < diffs.length ? page + 1 : null;
+    const preview = trimDiffs({ items: diffs.slice(start, start + 20) }, file_path, diff_offset);
     return { ...result, commits: commits.slice(0, 50), commits_truncated: commits.length > 50,
-      diffs: trimDiffs({ items: diffs.slice(0, 20) }).items, diffs_truncated: diffs.length > 20 };
+      diffs: preview.items, has_more: next !== null, next_page: next,
+      diffs_truncated: preview.truncated || next !== null || result.compare_timeout === true || !Array.isArray(result.diffs) };
   });
 
   tool('get_blame', 'Read git blame for a file, optionally limited to a range of lines.', {
@@ -225,8 +257,9 @@ export function registerTools(server, client) {
     source_branch: opt, target_branch: opt, updated_after: opt,
   }, mrFields);
   tool('get_mr', 'Read merge request details.', mr, ({ project_id, mr_iid }) => client.one(m(project_id, mr_iid)));
-  tool('mr_changes', 'Read a page of merge request file diffs.', { ...mr, ...pages },
-    async ({ project_id, mr_iid, ...params }) => trimDiffs(await list(m(project_id, mr_iid) + '/diffs', params)));
+  tool('mr_changes', 'Read a page of merge request file diffs.', { ...mr, ...pages, ...diffOptions },
+    async ({ project_id, mr_iid, file_path, diff_offset, ...params }) =>
+      trimDiffs(await list(m(project_id, mr_iid) + '/diffs', params), file_path, diff_offset));
   mrList('list_mr_commits', 'List commits included in a merge request.', '/commits');
   mrList('list_mr_discussions', 'List discussions on a merge request.', '/discussions');
   mrList('list_mr_notes', 'List notes on a merge request.', '/notes');
@@ -276,17 +309,42 @@ export function registerTools(server, client) {
     ({ project_id, tag_name }) => client.one(p(project_id) + '/releases/' + segment(tag_name)));
 }
 
-function trimDiffs(result) {
+function diffLimit(items) {
+  // Reserve space for every file and redistribute unused space from short patches.
   let budget = 48_000;
-  return {
-    ...result,
-    items: result.items.map(item => {
-      const diff = clip(item.diff ?? '', Math.min(12_000, budget));
-      budget -= diff.text.length;
-      return {
-        ...pick(item, ['old_path', 'new_path', 'new_file', 'renamed_file', 'deleted_file', 'collapsed', 'too_large']),
-        diff: diff.text, truncated: diff.truncated,
-      };
-    }),
-  };
+  const sizes = items.map(item => item.diff?.length ?? 0).sort((a, b) => a - b);
+  for (const [index, size] of sizes.entries()) {
+    const share = Math.min(12_000, Math.floor(budget / (sizes.length - index)));
+    if (size >= share) return share;
+    budget -= size;
+  }
+  return 12_000;
+}
+
+function trimDiffs(result, filePath, offset = 0) {
+  let files = result.items;
+  if (filePath) {
+    const file = files.find(item => item.new_path === filePath) ?? files.find(item => item.old_path === filePath);
+    if (!file) throw new GitLabError('File not found on this diff page. Check file_path and page settings.');
+    files = [file];
+  } else if (offset) {
+    throw new GitLabError('Specify file_path when using diff_offset.');
+  }
+  const limit = diffLimit(files);
+  const items = files.map(item => {
+    const patch = item.diff ?? '';
+    if (offset && (offset >= patch.length || /[\uDC00-\uDFFF]/.test(patch[offset]))) {
+      throw new GitLabError('Invalid diff_offset. Use next_diff_offset from the previous result.');
+    }
+    let end = Math.min(offset + limit, patch.length);
+    // Keep both halves of a UTF-16 surrogate pair in the same chunk.
+    if (end < patch.length && /[\uDC00-\uDFFF]/.test(patch[end])) end--;
+    const more = end < patch.length;
+    return {
+      ...pick(item, ['old_path', 'new_path', 'new_file', 'renamed_file', 'deleted_file', 'collapsed', 'too_large']),
+      diff: patch.slice(offset, end), next_diff_offset: more ? end : null,
+      truncated: more || item.collapsed === true || item.too_large === true || item.diff == null,
+    };
+  });
+  return { ...result, items, count: items.length, truncated: items.some(item => item.truncated) };
 }

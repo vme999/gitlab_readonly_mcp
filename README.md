@@ -11,7 +11,7 @@ Add this entry to your Codex configuration and set `GITLAB_TOKEN` to your PAT. K
 ```toml
 [mcp_servers.gitlab_readonly_mcp]
 command = "npx"
-args = ["-y", "@vme999/gitlab_readonly_mcp@0.1.1"]
+args = ["-y", "@vme999/gitlab_readonly_mcp@0.1.2"]
 startup_timeout_sec = 60
 
 [mcp_servers.gitlab_readonly_mcp.env]
@@ -35,10 +35,24 @@ Every tool name below has a `gitlab_` prefix.
 | CI/CD | `list_pipelines`, `get_pipeline`, `get_job_log`, `list_variables`, `list_group_variables` |
 | Tags and releases | `list_tags`, `get_tag`, `list_releases`, `get_release` |
 
-Use a project ID, a full namespace path, or a project URL from the configured GitLab instance. Issue and merge request tools take project-local IIDs, the numbers after `#` and `!`. List tools return `next_page` when another page is available. Batch file reads accept up to eight files at one ref and return errors per file.
+Use a project or group ID, full namespace path, or web URL from the configured GitLab instance. For example, `https://gitlab.example.com/groups/team/sub/-/settings/general` resolves to the group `team/sub`. Issue and merge request tools take project-local IIDs, the numbers after `#` and `!`. List tools return `next_page` when another page is available. Batch file reads accept up to eight files at one ref and return errors per file.
 
-GitLab API calls use GET. Project and group CI/CD variable tools omit variable values. File contents, diffs, and job logs are bounded. Some GitLab instances only search the default branch. Access to individual endpoints depends on GitLab version, plan, and permissions.
+GitLab API calls use GET. `get_project` and `get_group` return selected metadata and settings, excluding runner registration tokens and import URLs. Use `list_projects` with `group_id` for a group's projects. CI/CD variable tools omit variable values. Repository content and job logs can still contain secrets. Some GitLab instances only search the default branch. Access to individual endpoints depends on GitLab version, plan, and permissions.
+
+### Reading large diffs
+
+`mr_changes`, `get_commit` with `include_diff: true`, and `compare` share up to 48,000 UTF-16 code units of patch text across files per response, with a maximum of 12,000 per file.
+
+1. Follow `next_page` for more files. For `get_commit`, look inside `diffs`. The server paginates `compare` locally in groups of 20 files.
+2. When a file has a non-null `next_diff_offset`, repeat the call with the same page settings. Set `file_path` to its `new_path` or `old_path` and copy `next_diff_offset` into `diff_offset`. Append each returned `diff` until the offset is null. Each call fetches the page again, so restart if the refs or merge request change.
+3. Check `truncated` on each file and on the diff page. For `compare`, `diffs_truncated` also covers additional pages and `compare_timeout`. A truncated file with no continuation indicates GitLab omitted patch content, for example when `collapsed` or `too_large` is set.
+
+For example, to continue a file on the first page of `gitlab_mr_changes` after receiving `next_diff_offset: 8000`, use these arguments.
+
+```json
+{"project_id":"42","mr_iid":7,"page":1,"file_path":"src/main.js","diff_offset":8000}
+```
 
 ## Development
 
-Run `npm install` and `npm test`. The test exercises the MCP stdio transport against a local mock GitLab server.
+Run `npm ci` and `npm test`. The tests exercise the MCP stdio transport against a local mock GitLab server.

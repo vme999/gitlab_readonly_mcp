@@ -82,7 +82,7 @@ export class GitLabClient {
     this.fetch = fetchImpl;
   }
 
-  encodeId(input) {
+  encodeId(input, kind = 'project') {
     let value = input;
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
       let url;
@@ -94,7 +94,8 @@ export class GitLabClient {
       if (url.origin !== this.origin || !url.pathname.startsWith(this.root + '/')) {
         throw new GitLabError('Use a URL on the configured GitLab instance.');
       }
-      value = url.pathname.slice(this.root.length + 1).replace(/\/-\/.*$/, '').replace(/\.git$/, '');
+      value = url.pathname.slice(this.root.length + 1).replace(/\/-\/.*$/, '').replace(/\/+$/, '');
+      value = kind === 'group' ? value.replace(/^groups(?:\/|$)/, '') : value.replace(/\.git$/, '');
     }
     try {
       value = decodeURIComponent(value).replace(/^\/+|\/+$/g, '');
