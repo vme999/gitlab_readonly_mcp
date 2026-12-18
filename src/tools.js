@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { GitLabError } from './gitlab.js';
+import { detail, fields, pick } from './fields.js';
+import { GitLabError, resourceKeys } from './gitlab.js';
 
 const text = z.string().min(1);
 const opt = text.optional();
@@ -10,7 +11,9 @@ const pages = {
   page: id.optional().describe('Follow next_page to continue'),
   per_page: z.number().int().min(1).max(100).optional(),
 };
-const ref = opt.describe('Branch, tag, or commit SHA. Defaults to the default branch when supported.');
+const ref = opt.describe('Branch, tag, or commit SHA. For blob URLs specify ref if it contains a slash.');
+const detail_level = z.enum(['summary', 'full']).optional().describe(
+  'Default summary clips long text. Use full for complete text and selected extra fields.');
 const mr = { project_id: project, mr_iid: id.describe('Merge request IID shown after !') };
 const previewFields = ['id', 'name', 'path_with_namespace', 'description', 'default_branch', 'web_url', 'visibility', 'last_activity_at'];
 const projectFields = [
@@ -33,15 +36,16 @@ const fileRange = {
   start_line: id.optional().describe('First line, inclusive, one-based'),
   end_line: id.optional().describe('Last line, inclusive, one-based'),
 };
+const fileRead = {
+  ...fileRange,
+  file_offset: z.number().int().nonnegative().optional().describe(
+    'Resume at next_file_offset with the same ref, file and line range'),
+};
 const diffOptions = {
   file_path: opt.describe('Read one diff on this page by new_path or old_path'),
   diff_offset: z.number().int().nonnegative().optional().describe(
     'Resume at next_diff_offset with the same file_path and pagination settings'),
 };
-
-function pick(value, fields) {
-  return Object.fromEntries(fields.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
-}
 
 function segment(value) {
   if (value === '.' || value === '..') throw new GitLabError('Invalid path segment.');
@@ -52,16 +56,40 @@ function clip(value, cap) {
   return { text: value.slice(0, cap), truncated: value.length > cap };
 }
 
+function fileChunk(text, startLine, limit, offset = 0) {
+  if (offset && (offset >= text.length || /[\uDC00-\uDFFF]/.test(text[offset]) ||
+      (text[offset - 1] === '\r' && text[offset] === '\n'))) {
+    throw new GitLabError('Invalid file_offset. Use next_file_offset from the previous result.');
+  }
+  let end = Math.min(offset + limit, text.length);
+  if (end < text.length) {
+    if (/[\uDC00-\uDFFF]/.test(text[end]) || (text[end - 1] === '\r' && text[end] === '\n')) end--;
+    const chunk = text.slice(offset, end);
+    const lastBreak = Math.max(chunk.lastIndexOf('\n'), chunk.lastIndexOf('\r'));
+    if (lastBreak >= 0) end = offset + lastBreak + 1;
+  }
+  const content = text.slice(offset, end);
+  const truncated = end < text.length;
+  let line = startLine;
+  const newline = /\r\n|\r|\n/g;
+  const prefix = text.slice(0, end);
+  while (newline.test(prefix)) line++;
+  return {
+    content, truncated, returned_end_line: content ? line - Number(/[\r\n]$/.test(content)) : null,
+    next_start_line: truncated ? line : null, next_file_offset: truncated ? end : null,
+  };
+}
+
 function ok(value) {
   return { content: [{ type: 'text', text: JSON.stringify(value) }] };
 }
 
-function err(error) {
-  const message = error instanceof GitLabError ? error.message : 'Could not process the GitLab response.';
-  return { ...ok({ error: message, status: error.status }), isError: true };
+function errorData(error) {
+  if (error instanceof GitLabError) return { error: error.message, code: error.code, status: error.status };
+  return { error: 'Could not process the GitLab response.', code: 'INVALID_RESPONSE' };
 }
 
-export function registerTools(server, client) {
+export function registerTools(server, client, configError) {
   const p = value => '/projects/' + client.encodeId(value);
   const g = value => '/groups/' + client.encodeId(value, 'group');
   const m = (project_id, mr_iid) => p(project_id) + '/merge_requests/' + mr_iid;
@@ -73,26 +101,46 @@ export function registerTools(server, client) {
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: true },
     }, async args => {
       try {
+        if (configError) throw configError;
         return ok(await run(args));
       } catch (error) {
-        return err(error);
+        return { ...ok(errorData(error)), isError: true };
       }
     });
   }
 
-  async function list(path, params, fields) {
+  function resourceTool(route, name, description, schema, run) {
+    const key = resourceKeys[route];
+    tool(name, description, {
+      ...schema, project_id: project.optional(), [key]: schema[key].optional(),
+      url: opt.describe('GitLab /-/' + route + '/ web URL instead of project_id and ' + key),
+    }, ({ url, ...args }) => {
+      if (url) {
+        if (args.project_id !== undefined || args[key] !== undefined) {
+          throw new GitLabError('Use url alone or project_id and ' + key + ', not both.');
+        }
+        return run({ ...args, ...client.resource(url, route, args.ref) });
+      }
+      if (!args.project_id || !args[key]) throw new GitLabError('Provide url or both project_id and ' + key + '.');
+      return run(args);
+    });
+  }
+
+  async function list(path, params, keys, level) {
     const result = await client.list(path, params);
-    return fields ? { ...result, items: result.items.map(item => pick(item, fields)) } : result;
+    return keys ? { ...result, items: result.items.map(item => pick(item, keys, level)) } : result;
   }
 
-  function projectList(name, description, route, schema = {}, fields) {
+  function projectList(name, description, route, schema = {}, keys) {
     tool(name, description, { project_id: project, ...schema, ...pages },
-      ({ project_id, ...params }) => list(p(project_id) + route, params, fields));
+      ({ project_id, ...params }) => list(p(project_id) + route, params, keys));
   }
 
-  function mrList(name, description, route) {
-    tool(name, description, { ...mr, ...pages },
-      ({ project_id, mr_iid, ...params }) => list(m(project_id, mr_iid) + route, params));
+  function mrList(name, description, route, keys, longText = false) {
+    const schema = longText ? { ...mr, ...pages, detail_level } : { ...mr, ...pages };
+    resourceTool('merge_requests', name, description, schema,
+      ({ project_id, mr_iid, detail_level = 'summary', ...params }) =>
+        list(m(project_id, mr_iid) + route, params, keys, detail_level));
   }
 
   async function readFileAt(project_id, resolvedRef, file, limit) {
@@ -105,24 +153,24 @@ export function registerTools(server, client) {
     try {
       decoded = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from(data.content, 'base64'));
     } catch {
-      throw new GitLabError('The file is not UTF-8 text.');
+      throw new GitLabError('The file is not UTF-8 text.', 'UNSUPPORTED_FILE');
     }
-    if (decoded.includes('\0')) throw new GitLabError('The file appears to be binary.');
+    if (decoded.includes('\0')) throw new GitLabError('The file appears to be binary.', 'UNSUPPORTED_FILE');
     const lines = decoded.length ? decoded.split(/\r\n|\n|\r/) : [];
     if (lines.at(-1) === '' && /[\r\n]$/.test(decoded)) lines.pop();
     const selected = start_line || end_line ? lines.slice((start_line ?? 1) - 1, end_line).join('\n') : decoded;
-    const result = clip(selected, limit);
     return {
       file_path, ref: resolvedRef, size: data.size, last_commit_id: data.last_commit_id,
-      total_lines: lines.length, start_line, end_line, truncated: result.truncated, content: result.text,
+      total_lines: lines.length, start_line, end_line,
+      ...fileChunk(selected, start_line ?? 1, limit, file.file_offset),
     };
   }
 
   async function resolveRef(project_id, value) {
     if (value) return value;
-    const detail = await client.one(p(project_id));
-    if (!detail.default_branch) throw new GitLabError('The project has no default branch. Specify a ref.');
-    return detail.default_branch;
+    const { default_branch } = await client.one(p(project_id));
+    if (!default_branch) throw new GitLabError('The project has no default branch. Specify a ref.');
+    return default_branch;
   }
 
   tool('list_projects', 'Find projects by name or path. Defaults to projects where the caller is a member.', {
@@ -162,13 +210,13 @@ export function registerTools(server, client) {
 
   projectList('list_tree', 'List files and directories at a ref.', '/repository/tree', {
     path: opt, ref, recursive: z.boolean().optional(),
-  });
-  tool('get_file', 'Read a UTF-8 file, optionally limited to a range of lines.', {
-    project_id: project, ref, ...fileRange,
+  }, ['id', 'name', 'type', 'path', 'mode']);
+  resourceTool('blob', 'get_file', 'Read a UTF-8 file, optionally limited to a range of lines.', {
+    project_id: project, ref, ...fileRead,
   }, async ({ project_id, ref, ...file }) => readFileAt(project_id, await resolveRef(project_id, ref), file, 24_000));
 
   tool('get_files', 'Read up to eight UTF-8 files at one ref, with optional per-file line ranges.', {
-    project_id: project, ref, files: z.array(z.object(fileRange)).min(1).max(8),
+    project_id: project, ref, files: z.array(z.object(fileRead)).min(1).max(8),
   }, async ({ project_id, ref, files }) => {
     const resolved = await resolveRef(project_id, ref);
     const cap = Math.min(24_000, Math.floor(48_000 / files.length));
@@ -178,8 +226,7 @@ export function registerTools(server, client) {
         try {
           return await readFileAt(project_id, resolved, file, cap);
         } catch (error) {
-          const message = error instanceof GitLabError ? error.message : 'Could not read this file.';
-          return { file_path: file.file_path, error: message, status: error.status };
+          return { file_path: file.file_path, ...errorData(error) };
         }
       })),
     };
@@ -199,18 +246,20 @@ export function registerTools(server, client) {
     };
   });
 
-  projectList('list_branches', 'List repository branches.', '/repository/branches', { search: opt });
+  projectList('list_branches', 'List repository branches.', '/repository/branches', { search: opt },
+    ['name', 'merged', 'protected', 'default', 'commit', 'web_url']);
   projectList('list_commits', 'List commits, optionally scoped to a ref, path, and time range.', '/repository/commits', {
     ref_name: ref, path: opt, since: opt, until: opt, author: opt,
-  });
-  tool('get_commit', 'Read a commit. Set include_diff to true for file diffs and continuation.', {
-    project_id: project, sha: text, include_diff: z.boolean().optional(), ...pages, ...diffOptions,
-  }, async ({ project_id, sha, include_diff, file_path, diff_offset, ...params }) => {
+  }, fields.commit);
+  resourceTool('commit', 'get_commit', 'Read a commit. Set include_diff to true for file diffs and continuation.', {
+    project_id: project, sha: text, detail_level, include_diff: z.boolean().optional(), ...pages, ...diffOptions,
+  }, async ({ project_id, sha, detail_level, include_diff, file_path, diff_offset, ...params }) => {
     if (!include_diff && (file_path || diff_offset !== undefined)) {
       throw new GitLabError('Set include_diff to true to read a file diff.');
     }
     const path = p(project_id) + '/repository/commits/' + segment(sha);
-    const commit = await client.one(path);
+    const commit = detail(await client.one(path), 'commit',
+      [...fields.commit, 'message', 'parent_ids', 'stats'], detail_level);
     if (!include_diff) return commit;
     return { commit, diffs: trimDiffs(await list(path + '/diff', params), file_path, diff_offset) };
   });
@@ -225,12 +274,13 @@ export function registerTools(server, client) {
     const start = (page - 1) * 20;
     const next = start + 20 < diffs.length ? page + 1 : null;
     const preview = trimDiffs({ items: diffs.slice(start, start + 20) }, file_path, diff_offset);
-    return { ...result, commits: commits.slice(0, 50), commits_truncated: commits.length > 50,
+    return { ...pick(result, ['commit', 'compare_timeout', 'compare_same_ref', 'web_url']),
+      commits: commits.slice(0, 50).map(item => pick(item, fields.commit)), commits_truncated: commits.length > 50,
       diffs: preview.items, has_more: next !== null, next_page: next,
       diffs_truncated: preview.truncated || next !== null || result.compare_timeout === true || !Array.isArray(result.diffs) };
   });
 
-  tool('get_blame', 'Read git blame for a file, optionally limited to a range of lines.', {
+  resourceTool('blob', 'get_blame', 'Read git blame for a file, optionally limited to a range of lines.', {
     project_id: project, ref, ...fileRange,
   }, async ({ project_id, file_path, ref, start_line, end_line }) => {
     if (start_line && end_line && start_line > end_line) throw new GitLabError('Invalid line range.');
@@ -256,37 +306,41 @@ export function registerTools(server, client) {
     search: opt, author_username: opt, assignee_username: opt, labels: opt,
     source_branch: opt, target_branch: opt, updated_after: opt,
   }, mrFields);
-  tool('get_mr', 'Read merge request details.', mr, ({ project_id, mr_iid }) => client.one(m(project_id, mr_iid)));
-  tool('mr_changes', 'Read a page of merge request file diffs.', { ...mr, ...pages, ...diffOptions },
+  resourceTool('merge_requests', 'get_mr', 'Read merge request details.', { ...mr, detail_level },
+    async ({ project_id, mr_iid, detail_level }) =>
+      detail(await client.one(m(project_id, mr_iid)), 'mr', [...mrFields, ...fields.mrDetail], detail_level));
+  resourceTool('merge_requests', 'mr_changes', 'Read a page of merge request file diffs.', { ...mr, ...pages, ...diffOptions },
     async ({ project_id, mr_iid, file_path, diff_offset, ...params }) =>
       trimDiffs(await list(m(project_id, mr_iid) + '/diffs', params), file_path, diff_offset));
-  mrList('list_mr_commits', 'List commits included in a merge request.', '/commits');
-  mrList('list_mr_discussions', 'List discussions on a merge request.', '/discussions');
-  mrList('list_mr_notes', 'List notes on a merge request.', '/notes');
-  mrList('list_draft_notes', 'List the caller’s draft notes on a merge request.', '/draft_notes');
-  mrList('list_mr_pipelines', 'List pipelines associated with a merge request.', '/pipelines');
-  tool('get_mr_approvals', 'Read the approval state of a merge request.', mr,
-    ({ project_id, mr_iid }) => client.one(m(project_id, mr_iid) + '/approvals'));
-  mrList('list_mr_approval_rules', 'List approval rules attached to a merge request.', '/approval_rules');
+  mrList('list_mr_commits', 'List commits included in a merge request.', '/commits', fields.commit);
+  mrList('list_mr_discussions', 'List discussions on a merge request.', '/discussions', fields.discussion, true);
+  mrList('list_mr_notes', 'List notes on a merge request.', '/notes', fields.note, true);
+  mrList('list_draft_notes', 'List the caller’s draft notes on a merge request.', '/draft_notes', fields.note, true);
+  mrList('list_mr_pipelines', 'List pipelines associated with a merge request.', '/pipelines', fields.pipeline);
+  resourceTool('merge_requests', 'get_mr_approvals', 'Read the approval state of a merge request.', mr,
+    async ({ project_id, mr_iid }) => pick(await client.one(m(project_id, mr_iid) + '/approvals'), fields.approvals));
+  mrList('list_mr_approval_rules', 'List approval rules attached to a merge request.', '/approval_rules', fields.rule);
   tool('get_project_approvals', 'Read project-level approval configuration.', { project_id: project },
-    ({ project_id }) => client.one(p(project_id) + '/approvals'));
-  projectList('list_project_approval_rules', 'List project-level approval rules.', '/approval_rules');
+    async ({ project_id }) => pick(await client.one(p(project_id) + '/approvals'), fields.approvals));
+  projectList('list_project_approval_rules', 'List project-level approval rules.', '/approval_rules', {}, fields.rule);
 
   projectList('list_issues', 'List issues filtered by state, labels, text, or assignee.', '/issues', {
     state: z.enum(['opened', 'closed', 'all']).optional(), labels: opt, search: opt, assignee_username: opt,
   }, issueFields);
-  tool('get_issue', 'Read an issue by the IID shown after #.', { project_id: project, issue_iid: id },
-    ({ project_id, issue_iid }) => client.one(p(project_id) + '/issues/' + issue_iid));
+  resourceTool('issues', 'get_issue', 'Read an issue by the IID shown after #.', {
+    project_id: project, issue_iid: id, detail_level,
+  }, async ({ project_id, issue_iid, detail_level }) =>
+    detail(await client.one(p(project_id) + '/issues/' + issue_iid), 'issue', [...issueFields, ...fields.issueDetail], detail_level));
 
-  projectList('list_pipelines', 'List project pipelines.', '/pipelines', { ref, status: opt, source: opt });
-  tool('get_pipeline', 'Read pipeline details and optionally one page of jobs.', {
-    project_id: project, pipeline_id: id, include_jobs: z.boolean().optional(), ...pages,
-  }, async ({ project_id, pipeline_id, include_jobs, ...params }) => {
+  projectList('list_pipelines', 'List project pipelines.', '/pipelines', { ref, status: opt, source: opt }, fields.pipeline);
+  resourceTool('pipelines', 'get_pipeline', 'Read pipeline details and optionally one page of jobs.', {
+    project_id: project, pipeline_id: id, detail_level, include_jobs: z.boolean().optional(), ...pages,
+  }, async ({ project_id, pipeline_id, detail_level, include_jobs, ...params }) => {
     const path = pipeline(project_id, pipeline_id);
-    const detail = await client.one(path);
-    return include_jobs ? { pipeline: detail, jobs: await list(path + '/jobs', params) } : detail;
+    const result = detail(await client.one(path), 'pipeline', [...fields.pipeline, 'duration'], detail_level);
+    return include_jobs ? { pipeline: result, jobs: await list(path + '/jobs', params, fields.job) } : result;
   });
-  tool('get_job_log', 'Read a bounded tail of the job log.', {
+  resourceTool('jobs', 'get_job_log', 'Read a bounded tail of the job log.', {
     project_id: project, job_id: id, tail_lines: z.number().int().min(1).max(2000).optional(),
   }, async ({ project_id, job_id, tail_lines = 200 }) => {
     const { data } = await client.get(p(project_id) + '/jobs/' + job_id + '/trace', {}, { raw: true });
@@ -301,12 +355,12 @@ export function registerTools(server, client) {
     group_id: group, ...pages,
   }, ({ group_id, ...params }) => list(g(group_id) + '/variables', params, variableFields));
 
-  projectList('list_tags', 'List repository tags.', '/repository/tags', { search: opt });
+  projectList('list_tags', 'List repository tags.', '/repository/tags', { search: opt }, fields.tag);
   tool('get_tag', 'Read a tag by name.', { project_id: project, tag_name: text },
-    ({ project_id, tag_name }) => client.one(p(project_id) + '/repository/tags/' + segment(tag_name)));
-  projectList('list_releases', 'List project releases.', '/releases');
+    async ({ project_id, tag_name }) => pick(await client.one(p(project_id) + '/repository/tags/' + segment(tag_name)), fields.tag));
+  projectList('list_releases', 'List project releases.', '/releases', {}, ['name', 'tag_name', 'created_at', 'released_at', 'author', 'commit']);
   tool('get_release', 'Read a release by tag name.', { project_id: project, tag_name: text },
-    ({ project_id, tag_name }) => client.one(p(project_id) + '/releases/' + segment(tag_name)));
+    async ({ project_id, tag_name }) => pick(await client.one(p(project_id) + '/releases/' + segment(tag_name)), fields.release));
 }
 
 function diffLimit(items) {

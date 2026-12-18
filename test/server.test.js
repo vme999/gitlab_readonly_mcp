@@ -34,7 +34,7 @@ test('group web URLs keep the configured root and normalize only the group route
   assert.throws(() => client.encodeId('https://other.invalid/gitlab/groups/team', 'group'), /configured GitLab/);
 });
 
-async function startServer(t, handleRequest) {
+async function startServer(t, handleRequest, env = {}) {
   const requests = [];
   const mock = createServer((req, res) => {
     const url = new URL(req.url, 'http://' + req.headers.host);
@@ -51,7 +51,7 @@ async function startServer(t, handleRequest) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [fileURLToPath(new URL('../src/cli.js', import.meta.url))],
-    env: { GITLAB_URL: instance, GITLAB_TOKEN: 'mock-token' },
+    env: { GITLAB_URL: instance, GITLAB_TOKEN: 'mock-token', ...env },
     stderr: 'pipe',
   });
   const client = new Client({ name: 'mock-gitlab-test', version: '1' });
@@ -118,6 +118,7 @@ test('stdio tools read GitLab, paginate, and omit variable values', async t => {
   assert.equal(batch.data.items[0].content, 'two');
   assert.equal(batch.data.items[0].total_lines, 3);
   assert.equal(batch.data.items[1].status, 404);
+  assert.equal(batch.data.items[1].code, 'NOT_FOUND');
   assert.equal(requests.slice(beforeBatch).filter(req => req.url.pathname === '/api/v4/projects/team%2Fdemo').length, 1);
 
   const diff = await call('mr_changes', { project_id: '42', mr_iid: 7 });
@@ -262,4 +263,143 @@ test('compare reports file clipping, further diff pages and upstream timeouts se
   assert.equal((await call('compare', { ...args, to: 'omitted' })).data.diffs_truncated, true);
   assert.ok(requests.every(({ url }) => url.pathname === '/api/v4/projects/42/repository/compare' &&
     [...url.searchParams.keys()].every(key => ['from', 'to'].includes(key))));
+});
+
+test('missing or invalid configuration still advertises tools and never contacts GitLab', async t => {
+  for (const env of [{ GITLAB_URL: '', GITLAB_TOKEN: '' }, { GITLAB_TOKEN: '' },
+    { GITLAB_URL: '' }, { GITLAB_TOKEN: 'bad token' }, { GITLAB_URL: 'invalid' }]) {
+    const { client, call, requests } = await startServer(t, () => assert.fail('Unexpected request'), env);
+    assert.equal((await client.listTools()).tools.length, 37);
+    assert.match(client.getInstructions(), /GITLAB_TOKEN/);
+    const result = await call('list_projects', {});
+    assert.equal(result.error, true);
+    assert.equal(result.data.code, 'CONFIG_ERROR');
+    assert.match(result.data.error, /GITLAB_URL.*GITLAB_TOKEN.*read_api.*restart/i);
+    assert.doesNotMatch(result.data.error, /bad token|mock-token/);
+    assert.equal(requests.length, 0);
+  }
+});
+
+test('resource URLs use the configured instance, correct routes and local options only', async t => {
+  const { instance, requests, call } = await startServer(t, (url, reply) => {
+    if (url.pathname.endsWith('/diffs') || url.pathname.endsWith('/blame')) return reply([]);
+    if (url.pathname.includes('/files/')) return reply({ content: 'YQ==' });
+    return reply({ id: 42 });
+  });
+  const base = instance + '/team/sub/demo/-/';
+  for (const [name, route, expected, options] of [
+    ['get_mr', 'merge_requests/7/diffs?version=3#note_1', 'merge_requests/7'],
+    ['mr_changes', 'merge_requests/7', 'merge_requests/7/diffs?per_page=20&page=1'],
+    ['get_issue', 'issues/9', 'issues/9', { detail_level: 'full' }],
+    ['get_commit', 'commit/abc123', 'repository/commits/abc123'],
+    ['get_pipeline', 'pipelines/11', 'pipelines/11'],
+    ['get_job_log', 'jobs/12', 'jobs/12/trace'],
+    ['get_file', 'blob/main/a/b%20c', 'repository/files/a%2Fb%20c?ref=main'],
+    ['get_file', 'blob/team%2Fdev/src/a', 'repository/files/src%2Fa?ref=team%2Fdev'],
+    ['get_blame', 'blob/team/dev/a', 'repository/files/a/blame?ref=team%2Fdev', { ref: 'team/dev' }],
+  ]) {
+    const result = await call(name, { url: base + route, ...options });
+    assert.equal(result.error, false, name);
+    assert.equal(requests.at(-1).url.href, instance + '/api/v4/projects/team%2Fsub%2Fdemo/' + expected);
+  }
+  const count = requests.length;
+  for (const args of [{}, { project_id: '42' }, { url: base + 'issues/7' }, { url: base + 'merge_requests/0' },
+    { url: base + 'merge_requests/7', mr_iid: 8 }, { url: 'https://other.invalid/a/b/-/merge_requests/7' },
+    { url: base.replace('://', '://name:secret@') + 'merge_requests/7' }]) {
+    const result = await call('get_mr', args);
+    assert.equal(result.error, true);
+    assert.equal(result.data.code, 'INVALID_INPUT');
+    assert.doesNotMatch(result.data.error, /secret/);
+  }
+  assert.equal(requests.length, count);
+});
+
+test('summary and full filter nested fields and preserve complete text on request', async t => {
+  const text = 'x'.repeat(3999) + '🌍test';
+  const author = { username: 'dev', email: 'private', unknown: 'private' };
+  const { instance, requests, call } = await startServer(t, (url, reply) => {
+    const note = { id: 4, author, body: text, position: { new_line: 3, unknown: 'private' }, other: 'private' };
+    if (url.pathname.endsWith('/discussions')) return reply([{ id: 'thread', notes: [note], other: 'private' }]);
+    if (url.pathname.endsWith('/jobs')) return reply([{ name: 'build', status: 'success', runner: 'private' }]);
+    return reply({ id: 1, author, reviewers: [author], description: text, changes_count: '5',
+      head_pipeline: { id: 3, ignored: 'private' }, status: 'success', ignored: 'private' });
+  });
+  const url = instance + '/team/demo/-/merge_requests/1';
+  const summary = (await call('get_mr', { url })).data;
+  assert.equal(summary.description_truncated, true);
+  assert.equal(summary.description, 'x'.repeat(3999));
+  assert.equal(summary.changes_count, undefined);
+  const full = (await call('get_mr', { project_id: '42', mr_iid: 1, detail_level: 'full' })).data;
+  assert.equal(full.description, text);
+  assert.equal(full.changes_count, '5');
+  assert.deepEqual(full.reviewers, [{ username: 'dev' }]);
+  assert.deepEqual(full.head_pipeline, { id: 3 });
+  const thread = async detail_level => (await call('list_mr_discussions', { url, detail_level })).data.items[0];
+  assert.equal((await thread()).notes[0].body_truncated, true);
+  const discussion = await thread('full');
+  assert.equal(discussion.notes[0].body, text);
+  assert.deepEqual(discussion.notes[0].position, { new_line: 3 });
+  const { data } = await call('get_pipeline', { project_id: '42', pipeline_id: 3, include_jobs: true, detail_level: 'full' });
+  assert.deepEqual(data.jobs.items, [{ name: 'build', status: 'success' }]);
+  assert.doesNotMatch(JSON.stringify([summary, full, discussion, data]), /private/);
+  assert.ok(requests.every(req => !req.url.searchParams.has('detail_level')));
+});
+
+test('file continuation preserves CRLF, complete lines, long Unicode lines and batch ranges', async t => {
+  const long = '中'.repeat(23_999) + '🌍end';
+  const text = 'first\r\n' + long + '\r\nlast\r\n';
+  const { call, requests } = await startServer(t, (url, reply) => reply({ content: Buffer.from(text).toString('base64') }));
+  const args = { project_id: '42', ref: 'main', file_path: 'code.js' };
+  const read = async file_offset => (await call('get_file', { ...args, file_offset })).data;
+  const first = await read();
+  assert.equal(first.content, 'first\r\n');
+  assert.equal(first.returned_end_line, 1);
+  assert.equal(first.next_start_line, 2);
+  const second = await read(first.next_file_offset);
+  assert.equal(second.content, '中'.repeat(23_999));
+  assert.equal(second.next_start_line, 2);
+  const last = await read(second.next_file_offset);
+  assert.equal(last.next_file_offset, null);
+  assert.equal(last.next_start_line, null);
+  assert.equal(last.returned_end_line, 3);
+  assert.equal(first.content + second.content + last.content, text);
+  for (const offset of [6, second.next_file_offset + 1, text.length]) {
+    assert.equal((await read(offset)).code, 'INVALID_INPUT');
+  }
+  const batch = async file_offset => (await call('get_files', {
+    project_id: '42', ref: 'main',
+    files: [{ file_path: 'code.js', start_line: 2, end_line: 2, file_offset }, { file_path: 'b' }, { file_path: 'c' }],
+  })).data.items[0];
+  const part = await batch();
+  assert.equal(part.next_file_offset, 16_000);
+  assert.equal(part.content + (await batch(part.next_file_offset)).content, long);
+  assert.ok(requests.every(req => req.url.search === '?ref=main'));
+});
+
+test('HTTP failures include stable codes and omit upstream error messages', async t => {
+  const { call } = await startServer(t, (url, reply) => reply({ message: 'private' }, Number(url.pathname.split('/').at(-1))));
+  for (const [status, code] of [[401, 'UNAUTHORIZED'], [403, 'FORBIDDEN'], [404, 'NOT_FOUND'],
+    [429, 'RATE_LIMITED'], [500, 'HTTP_ERROR']]) {
+    const result = await call('get_project', { project_id: String(status) });
+    assert.equal(result.error, true);
+    assert.equal(result.data.status, status);
+    assert.equal(result.data.code, code);
+    assert.doesNotMatch(result.data.error, /private/);
+  }
+});
+
+test('network, timeout and response errors are distinct and omit sensitive details', async () => {
+  for (const [code, fetchImpl] of [
+    ['NETWORK_ERROR', async () => { throw new TypeError('private'); }],
+    ['TIMEOUT', async () => { throw new DOMException('private', 'TimeoutError'); }],
+    ['INVALID_RESPONSE', async () => new Response('private')],
+    ['RESPONSE_TOO_LARGE', async () => new Response('private', { headers: { 'content-length': '30000000' } })],
+  ]) {
+    const client = new GitLabClient({ instance: 'https://gitlab.example.com', token: 'mock-token', fetchImpl });
+    await assert.rejects(client.one('/projects'), error => {
+      assert.equal(error.code, code);
+      assert.doesNotMatch(error.message, /private|mock-token/);
+      return true;
+    });
+  }
 });
