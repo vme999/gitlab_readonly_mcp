@@ -1,7 +1,20 @@
 {
   "name": "@vme999/gitlab_readonly_mcp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Read-only GitLab MCP server with project discovery, code browsing, and batch file reads",
+  "keywords": [
+    "gitlab",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "gitlab-mcp",
+    "gitlab-api",
+    "readonly",
+    "read-only",
+    "code-review",
+    "merge-request",
+    "ci-cd"
+  ],
   "license": "UNLICENSED",
   "type": "module",
   "bin": {
